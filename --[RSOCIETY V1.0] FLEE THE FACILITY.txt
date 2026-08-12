@@ -1,0 +1,1576 @@
+--[RSOCIETY V1.0] FLEE THE FACILITY SCRIPT
+
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local GuiService = game:GetService("GuiService")
+local TweenService = game:GetService("TweenService")
+local Stats = game:GetService("Stats")
+local HttpService = game:GetService("HttpService")
+
+-- Compatibilidade de Sistema de Arquivos do Executor
+local writeFile = writefile or write_file
+local readFile = readfile or read_file
+local isFile = isfile or is_file
+local delFile = delfile or del_file
+local listFiles = listfiles or list_files
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = workspace.CurrentCamera
+
+-- Configurações do Script
+local Config = {
+    HighlightsEnabled = false,
+    TracersEnabled = false,
+    DistanceEnabled = false,
+    ComputersEnabled = false,
+    ComputerDistEnabled = false,
+    HammersEnabled = false,
+    FullbrightEnabled = false,
+    NoFogEnabled = false,
+    NoClipEnabled = false,
+    TargetWalkSpeed = 16,
+    MatrixGreen = Color3.fromRGB(0, 255, 70),
+    PurpleColor = Color3.fromRGB(170, 0, 255),
+    CompletedColor = Color3.fromRGB(0, 255, 0),
+    BeastColor = Color3.fromRGB(255, 30, 30),
+    DarkBg = Color3.fromRGB(10, 10, 10),
+    HeaderBg = Color3.fromRGB(5, 25, 5),
+    AssetLogo = "rbxassetid://73553328011178",
+    HeaderLogo = "rbxassetid://14245254961"
+}
+
+-- Caches do Sistema
+local ActiveHighlights = {}
+local ActiveTracers = {}
+local ActiveDistances = {}
+local ActiveCompDistances = {}
+local ActiveCompLabels = {}
+local ToggleControls = {}
+
+local CachedComputers = {}
+local CachedHammers = {}
+
+-- Cache de Iluminação para Restauração do NoFog
+local OriginalLighting = {
+    GlobalShadows = Lighting.GlobalShadows,
+    FogStart = Lighting.FogStart,
+    FogEnd = Lighting.FogEnd,
+    Ambient = Lighting.Ambient
+}
+
+local OriginalAtmospheres = {}
+local DisabledEffects = {}
+
+---------------------------------------------------------
+-- UTILITÁRIOS E ANIMAÇÕES
+---------------------------------------------------------
+local function tweenObj(obj, time, properties)
+    local info = TweenInfo.new(time, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    local tween = TweenService:Create(obj, info, properties)
+    tween:Play()
+    return tween
+end
+
+local function applyWalkSpeed()
+    if LocalPlayer.Character then
+        local humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if humanoid then
+            humanoid.WalkSpeed = Config.TargetWalkSpeed
+        end
+    end
+end
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    char:WaitForChild("Humanoid")
+    applyWalkSpeed()
+end)
+
+local function makeDraggable(frame, handle)
+    local dragHandle = handle or frame
+    local dragging, dragInput, dragStart, startPos
+
+    dragHandle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+
+    dragHandle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+local function addClickEffect(button)
+    local origSize = button.Size
+    button.MouseButton1Down:Connect(function()
+        tweenObj(button, 0.08, {Size = UDim2.new(origSize.X.Scale * 0.95, origSize.X.Offset, origSize.Y.Scale * 0.95, origSize.Y.Offset)})
+    end)
+    button.MouseButton1Up:Connect(function()
+        tweenObj(button, 0.1, {Size = origSize})
+    end)
+end
+
+-- CORREÇÃO DA FÍSICA: Apenas tronco principal mantém colisão para evitar tropeço
+local function setCharacterCollision(collidable)
+    if LocalPlayer.Character then
+        for _, part in ipairs(LocalPlayer.Character:GetDescendants()) do
+            if part:IsA("BasePart") then
+                if part.Name == "HumanoidRootPart" or part.Name == "Torso" or part.Name == "UpperTorso" or part.Name == "LowerTorso" then
+                    part.CanCollide = collidable
+                else
+                    part.CanCollide = false
+                end
+            end
+        end
+    end
+end
+
+---------------------------------------------------------
+-- SISTEMA DE TOGGLES COM CALLBACKS
+---------------------------------------------------------
+local function updateToggleState(key, state, triggerCallback)
+    Config[key] = state
+    if key == "NoClipEnabled" and not state then
+        setCharacterCollision(true)
+    end
+    if ToggleControls[key] then
+        if ToggleControls[key].Update then
+            ToggleControls[key].Update(state)
+        end
+        if triggerCallback and ToggleControls[key].Callback then
+            ToggleControls[key].Callback(state)
+        end
+    end
+end
+
+---------------------------------------------------------
+-- OTIMIZAÇÃO NO FOG
+---------------------------------------------------------
+local function applyNoFog()
+    Lighting.FogStart = 9e10
+    Lighting.FogEnd = 9e10
+
+    for _, obj in ipairs(Lighting:GetDescendants()) do
+        if obj:IsA("Atmosphere") then
+            if not OriginalAtmospheres[obj] then
+                OriginalAtmospheres[obj] = {
+                    Density = obj.Density,
+                    Haze = obj.Haze,
+                    Glare = obj.Glare
+                }
+            end
+            obj.Density = 0
+            obj.Haze = 0
+            obj.Glare = 0
+        elseif obj:IsA("DepthOfFieldEffect") or obj:IsA("BlurEffect") then
+            if DisabledEffects[obj] == nil then
+                DisabledEffects[obj] = obj.Enabled
+            end
+            obj.Enabled = false
+        end
+    end
+
+    for _, obj in ipairs(workspace:GetChildren()) do
+        if obj:IsA("Atmosphere") then
+            if not OriginalAtmospheres[obj] then
+                OriginalAtmospheres[obj] = {
+                    Density = obj.Density,
+                    Haze = obj.Haze,
+                    Glare = obj.Glare
+                }
+            end
+            obj.Density = 0
+            obj.Haze = 0
+            obj.Glare = 0
+        end
+    end
+end
+
+local function restoreFog()
+    Lighting.FogStart = OriginalLighting.FogStart
+    Lighting.FogEnd = OriginalLighting.FogEnd
+
+    for obj, data in pairs(OriginalAtmospheres) do
+        if obj and obj.Parent then
+            obj.Density = data.Density
+            obj.Haze = data.Haze
+            obj.Glare = data.Glare
+        end
+    end
+    OriginalAtmospheres = {}
+
+    for obj, wasEnabled in pairs(DisabledEffects) do
+        if obj and obj.Parent then
+            obj.Enabled = wasEnabled
+        end
+    end
+    DisabledEffects = {}
+end
+
+---------------------------------------------------------
+-- MONITORAMENTO & PERFORMANCE
+---------------------------------------------------------
+local frameCount = 0
+local lastFpsUpdate = tick()
+local currentFPS = 60
+
+RunService.RenderStepped:Connect(function()
+    frameCount = frameCount + 1
+    if tick() - lastFpsUpdate >= 1 then
+        currentFPS = frameCount
+        frameCount = 0
+        lastFpsUpdate = tick()
+    end
+end)
+
+-- Loop de NoClip
+RunService.Stepped:Connect(function()
+    if Config.NoClipEnabled and LocalPlayer.Character then
+        for _, part in ipairs(LocalPlayer.Character:GetDescendants()) do
+            if part:IsA("BasePart") then
+                part.CanCollide = false
+            end
+        end
+    end
+end)
+
+local function getPing()
+    local ping = 0
+    pcall(function()
+        ping = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
+    end)
+    return ping
+end
+
+local function getBeastName()
+    for _, p in ipairs(Players:GetPlayers()) do
+        local isBeast = p:FindFirstChild("IsBeast") 
+            or (p.Character and (p.Character:FindFirstChild("Hammer") or p.Character:FindFirstChild("Marreta")))
+            or (p:FindFirstChild("Backpack") and (p.Backpack:FindFirstChild("Hammer") or p.Backpack:FindFirstChild("Marreta")))
+        if isBeast then
+            return p.DisplayName or p.Name
+        end
+    end
+    return "Ninguém / Procurando..."
+end
+
+---------------------------------------------------------
+-- CACHE DE COMPUTADORES E MARRETAS
+---------------------------------------------------------
+local function isActualComputer(obj)
+    if not (obj and obj:IsA("Model")) then return false end
+    local nameLower = string.lower(obj.Name)
+    if nameLower == "computertable" or string.find(nameLower, "computer") then
+        if obj:FindFirstChild("Screen") or obj:FindFirstChild("ComputerScreen") or obj:FindFirstChild("Keyboard") or obj:FindFirstChild("IsHacked") or obj:FindFirstChild("Hacked") then
+            local mainPart = obj:FindFirstChild("Screen") or obj:FindFirstChild("ComputerScreen") or obj.PrimaryPart or obj:FindFirstChildOfClass("BasePart")
+            if mainPart and mainPart.Position.Y < 70 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function updateWorkspaceCache()
+    local comps = {}
+    local hams = {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if isActualComputer(obj) then
+            table.insert(comps, obj)
+        elseif obj:IsA("Model") and (obj.Name == "Hammer" or obj.Name == "Marreta") then
+            table.insert(hams, obj)
+        end
+    end
+    CachedComputers = comps
+    CachedHammers = hams
+end
+
+spawn(function()
+    while true do
+        updateWorkspaceCache()
+        wait(2)
+    end
+end)
+
+---------------------------------------------------------
+-- GUIS PRINCIPAIS
+---------------------------------------------------------
+local MainGui = Instance.new("ScreenGui")
+MainGui.Name = "RSocietyMatrixSystem"
+MainGui.ResetOnSpawn = false
+MainGui.IgnoreGuiInset = true
+MainGui.Parent = PlayerGui
+
+local TracerGui = Instance.new("ScreenGui")
+TracerGui.Name = "MatrixTracerGui"
+TracerGui.ResetOnSpawn = false
+TracerGui.IgnoreGuiInset = true
+TracerGui.Parent = PlayerGui
+
+---------------------------------------------------------
+-- TELA DE LOADING MATRIX
+---------------------------------------------------------
+local LoadingFrame = Instance.new("Frame")
+LoadingFrame.Name = "LoadingFrame"
+LoadingFrame.Size = UDim2.new(1, 0, 1, 0)
+LoadingFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+LoadingFrame.ZIndex = 100
+LoadingFrame.Parent = MainGui
+
+local LoadingBgImage = Instance.new("ImageLabel")
+LoadingBgImage.Size = UDim2.new(0, 320, 0, 320)
+LoadingBgImage.Position = UDim2.new(0.5, -160, 0.38, -160)
+LoadingBgImage.BackgroundTransparency = 1
+LoadingBgImage.Image = Config.AssetLogo
+LoadingBgImage.ImageColor3 = Config.MatrixGreen
+LoadingBgImage.ImageTransparency = 0.2
+LoadingBgImage.ZIndex = 101
+LoadingBgImage.Parent = LoadingFrame
+
+local LoadingTitle = Instance.new("TextLabel")
+LoadingTitle.Size = UDim2.new(1, 0, 0, 40)
+LoadingTitle.Position = UDim2.new(0, 0, 0.72, 0)
+LoadingTitle.BackgroundTransparency = 1
+LoadingTitle.Font = Enum.Font.Code
+LoadingTitle.Text = "SEJA BEM-VINDO! CARREGANDO FRAMEWORK [RSOCIETY]..."
+LoadingTitle.TextColor3 = Config.MatrixGreen
+LoadingTitle.TextSize = 15
+LoadingTitle.ZIndex = 101
+LoadingTitle.Parent = LoadingFrame
+
+local LoadingBarBg = Instance.new("Frame")
+LoadingBarBg.Size = UDim2.new(0, 400, 0, 8)
+LoadingBarBg.Position = UDim2.new(0.5, -200, 0.78, 0)
+LoadingBarBg.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+LoadingBarBg.BorderColor3 = Config.MatrixGreen
+LoadingBarBg.BorderSizePixel = 1
+LoadingBarBg.ZIndex = 101
+LoadingBarBg.Parent = LoadingFrame
+
+local LoadingBarFill = Instance.new("Frame")
+LoadingBarFill.Size = UDim2.new(0, 0, 1, 0)
+LoadingBarFill.BackgroundColor3 = Config.MatrixGreen
+LoadingBarFill.BorderSizePixel = 0
+LoadingBarFill.ZIndex = 102
+LoadingBarFill.Parent = LoadingBarBg
+
+---------------------------------------------------------
+-- TELA DE LOGIN
+---------------------------------------------------------
+local LoginFrame = Instance.new("Frame")
+LoginFrame.Name = "LoginFrame"
+LoginFrame.Size = UDim2.new(0, 380, 0, 500)
+LoginFrame.Position = UDim2.new(0.5, -190, 0.5, -250)
+LoginFrame.BackgroundColor3 = Config.DarkBg
+LoginFrame.BorderColor3 = Config.MatrixGreen
+LoginFrame.BorderSizePixel = 2
+LoginFrame.Visible = false
+LoginFrame.ZIndex = 90
+LoginFrame.Parent = MainGui
+
+local CustomHeaderImage = Instance.new("ImageLabel")
+CustomHeaderImage.Size = UDim2.new(0, 110, 0, 110)
+CustomHeaderImage.Position = UDim2.new(0.5, -55, 0, 20)
+CustomHeaderImage.BackgroundTransparency = 1
+CustomHeaderImage.Image = Config.HeaderLogo
+CustomHeaderImage.ImageColor3 = Config.MatrixGreen
+CustomHeaderImage.ZIndex = 91
+CustomHeaderImage.Parent = LoginFrame
+
+local LoginTitle = Instance.new("TextLabel")
+LoginTitle.Size = UDim2.new(1, 0, 0, 30)
+LoginTitle.Position = UDim2.new(0, 0, 0, 145)
+LoginTitle.BackgroundTransparency = 1
+LoginTitle.Font = Enum.Font.Code
+LoginTitle.Text = "SCRIPTS | RSOCIETY"
+LoginTitle.TextColor3 = Config.MatrixGreen
+LoginTitle.TextSize = 20
+LoginTitle.ZIndex = 91
+LoginTitle.Parent = LoginFrame
+
+local LoginSub = Instance.new("TextLabel")
+LoginSub.Size = UDim2.new(1, -20, 0, 20)
+LoginSub.Position = UDim2.new(0, 10, 0, 175)
+LoginSub.BackgroundTransparency = 1
+LoginSub.Font = Enum.Font.Code
+LoginSub.Text = "WE ARE FINALLY FREE. WE ARE FINALLY AWAKE."
+LoginSub.TextColor3 = Config.MatrixGreen
+LoginSub.TextSize = 10
+LoginSub.ZIndex = 91
+LoginSub.Parent = LoginFrame
+
+local UserBox = Instance.new("TextBox")
+UserBox.Size = UDim2.new(0.85, 0, 0, 38)
+UserBox.Position = UDim2.new(0.075, 0, 0, 220)
+UserBox.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+UserBox.BorderColor3 = Config.MatrixGreen
+UserBox.Font = Enum.Font.Code
+UserBox.PlaceholderText = "Usuário"
+UserBox.PlaceholderColor3 = Color3.fromRGB(0, 120, 35)
+UserBox.Text = ""
+UserBox.TextColor3 = Config.MatrixGreen
+UserBox.TextSize = 13
+UserBox.ZIndex = 91
+UserBox.Parent = LoginFrame
+
+local PassBox = Instance.new("TextBox")
+PassBox.Size = UDim2.new(0.85, 0, 0, 38)
+PassBox.Position = UDim2.new(0.075, 0, 0, 275)
+PassBox.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+PassBox.BorderColor3 = Config.MatrixGreen
+PassBox.Font = Enum.Font.Code
+PassBox.PlaceholderText = "Senha"
+PassBox.PlaceholderColor3 = Color3.fromRGB(0, 120, 35)
+PassBox.Text = ""
+PassBox.TextColor3 = Config.MatrixGreen
+PassBox.TextSize = 13
+PassBox.ZIndex = 91
+PassBox.Parent = LoginFrame
+
+local LoginBtn = Instance.new("TextButton")
+LoginBtn.Size = UDim2.new(0.85, 0, 0, 42)
+LoginBtn.Position = UDim2.new(0.075, 0, 0, 340)
+LoginBtn.BackgroundColor3 = Config.HeaderBg
+LoginBtn.BorderColor3 = Config.MatrixGreen
+LoginBtn.Font = Enum.Font.Code
+LoginBtn.Text = "Começar a scriptar"
+LoginBtn.TextColor3 = Config.MatrixGreen
+LoginBtn.TextSize = 14
+LoginBtn.ZIndex = 91
+LoginBtn.Parent = LoginFrame
+addClickEffect(LoginBtn)
+
+local StatusLabel = Instance.new("TextLabel")
+StatusLabel.Size = UDim2.new(1, 0, 0, 20)
+StatusLabel.Position = UDim2.new(0, 0, 0, 400)
+StatusLabel.BackgroundTransparency = 1
+StatusLabel.Font = Enum.Font.Code
+StatusLabel.Text = ""
+StatusLabel.TextColor3 = Config.BeastColor
+StatusLabel.TextSize = 11
+StatusLabel.ZIndex = 91
+StatusLabel.Parent = LoginFrame
+
+---------------------------------------------------------
+-- HUDS ARRASTÁVEIS
+---------------------------------------------------------
+local StatsFrame = Instance.new("Frame")
+StatsFrame.Name = "StatsHUD"
+StatsFrame.Size = UDim2.new(0, 210, 0, 55)
+StatsFrame.Position = UDim2.new(1, -220, 0, 20)
+StatsFrame.BackgroundColor3 = Config.DarkBg
+StatsFrame.BorderColor3 = Config.MatrixGreen
+StatsFrame.BorderSizePixel = 1
+StatsFrame.Visible = false
+StatsFrame.Parent = MainGui
+
+makeDraggable(StatsFrame)
+
+local StatsText = Instance.new("TextLabel")
+StatsText.Size = UDim2.new(1, -10, 1, 0)
+StatsText.Position = UDim2.new(0, 5, 0, 0)
+StatsText.BackgroundTransparency = 1
+StatsText.Font = Enum.Font.Code
+StatsText.TextColor3 = Config.MatrixGreen
+StatsText.TextSize = 11
+StatsText.TextXAlignment = Enum.TextXAlignment.Left
+StatsText.TextYAlignment = Enum.TextYAlignment.Center
+StatsText.Parent = StatsFrame
+
+RunService.RenderStepped:Connect(function()
+    if StatsFrame.Visible then
+        StatsText.Text = string.format(" [MATRIX PERFORMANCE]\n FPS: %d\n PING: %d ms\n JOGADORES: %d/%d", currentFPS, getPing(), #Players:GetPlayers(), Players.MaxPlayers)
+    end
+end)
+
+local NotifFrame = Instance.new("Frame")
+NotifFrame.Name = "NotifHUD"
+NotifFrame.Size = UDim2.new(0, 240, 0, 60)
+NotifFrame.Position = UDim2.new(1, -250, 1, -80)
+NotifFrame.BackgroundColor3 = Config.DarkBg
+NotifFrame.BorderColor3 = Config.MatrixGreen
+NotifFrame.BorderSizePixel = 1
+NotifFrame.Visible = false
+NotifFrame.Parent = MainGui
+
+local NotifTitle = Instance.new("Frame")
+NotifTitle.Size = UDim2.new(1, 0, 0, 18)
+NotifTitle.BackgroundColor3 = Config.HeaderBg
+NotifTitle.BorderSizePixel = 0
+NotifTitle.Parent = NotifFrame
+
+local NotifTitleText = Instance.new("TextLabel")
+NotifTitleText.Size = UDim2.new(1, -5, 1, 0)
+NotifTitleText.Position = UDim2.new(0, 5, 0, 0)
+NotifTitleText.BackgroundTransparency = 1
+NotifTitleText.Font = Enum.Font.Code
+NotifTitleText.Text = "> MONITOR FTF"
+NotifTitleText.TextColor3 = Config.MatrixGreen
+NotifTitleText.TextSize = 10
+NotifTitleText.TextXAlignment = Enum.TextXAlignment.Left
+NotifTitleText.Parent = NotifTitle
+
+makeDraggable(NotifFrame, NotifTitle)
+
+local NotifText = Instance.new("TextLabel")
+NotifText.Size = UDim2.new(1, -10, 1, -18)
+NotifText.Position = UDim2.new(0, 5, 0, 18)
+NotifText.BackgroundTransparency = 1
+NotifText.Font = Enum.Font.Code
+NotifText.TextColor3 = Config.MatrixGreen
+NotifText.TextSize = 11
+NotifText.TextXAlignment = Enum.TextXAlignment.Left
+NotifText.Parent = NotifFrame
+
+spawn(function()
+    while true do
+        if NotifFrame.Visible then
+            NotifText.Text = string.format("FERA: %s\nTOTAL NO MAPA: %d", getBeastName(), #Players:GetPlayers())
+        end
+        wait(1)
+    end
+end)
+
+---------------------------------------------------------
+-- PAINEL PRINCIPAL
+---------------------------------------------------------
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 530, 0, 400)
+MainFrame.Position = UDim2.new(0.5, -265, 0.5, -200)
+MainFrame.BackgroundColor3 = Config.DarkBg
+MainFrame.BorderColor3 = Config.MatrixGreen
+MainFrame.BorderSizePixel = 2
+MainFrame.Visible = false
+MainFrame.Parent = MainGui
+
+local TitleBar = Instance.new("Frame")
+TitleBar.Name = "TitleBar"
+TitleBar.Size = UDim2.new(1, 0, 0, 30)
+TitleBar.BackgroundColor3 = Config.HeaderBg
+TitleBar.BorderColor3 = Config.MatrixGreen
+TitleBar.BorderSizePixel = 1
+TitleBar.Parent = MainFrame
+
+makeDraggable(MainFrame, TitleBar)
+
+local TitleText = Instance.new("TextLabel")
+TitleText.Size = UDim2.new(0.5, -10, 1, 0)
+TitleText.Position = UDim2.new(0, 10, 0, 0)
+TitleText.BackgroundTransparency = 1
+TitleText.Font = Enum.Font.Code
+TitleText.Text = "[RSOCIETY] - FTF v1.0"
+TitleText.TextColor3 = Config.MatrixGreen
+TitleText.TextSize = 12
+TitleText.TextXAlignment = Enum.TextXAlignment.Left
+TitleText.Parent = TitleBar
+
+-- TEXTO DE BOAS-VINDAS NO TOPO DA UI
+local WelcomeText = Instance.new("TextLabel")
+WelcomeText.Name = "WelcomeText"
+WelcomeText.Size = UDim2.new(0.5, -10, 1, 0)
+WelcomeText.Position = UDim2.new(0.5, 0, 0, 0)
+WelcomeText.BackgroundTransparency = 1
+WelcomeText.Font = Enum.Font.Code
+WelcomeText.Text = "Seja Bem-vindo, Usuário"
+WelcomeText.TextColor3 = Config.MatrixGreen
+WelcomeText.TextSize = 11
+WelcomeText.TextXAlignment = Enum.TextXAlignment.Right
+WelcomeText.Parent = TitleBar
+
+---------------------------------------------------------
+-- TECLA HOME (ABRIR/FECHAR)
+---------------------------------------------------------
+local isMainOpen = false
+local isAnimating = false
+
+local function toggleMainFrame()
+    if isAnimating then return end
+    isAnimating = true
+
+    if isMainOpen then
+        tweenObj(MainFrame, 0.25, {Position = UDim2.new(MainFrame.Position.X.Scale, MainFrame.Position.X.Offset, MainFrame.Position.Y.Scale, MainFrame.Position.Y.Offset + 20)})
+        local t = tweenObj(MainFrame, 0.25, {Size = UDim2.new(0, 530, 0, 0)})
+        t.Completed:Connect(function()
+            MainFrame.Visible = false
+            MainFrame.Position = UDim2.new(MainFrame.Position.X.Scale, MainFrame.Position.X.Offset, MainFrame.Position.Y.Scale, MainFrame.Position.Y.Offset - 20)
+            isMainOpen = false
+            isAnimating = false
+        end)
+    else
+        MainFrame.Visible = true
+        MainFrame.Size = UDim2.new(0, 530, 0, 0)
+        local t = tweenObj(MainFrame, 0.3, {Size = UDim2.new(0, 530, 0, 400)})
+        t.Completed:Connect(function()
+            isMainOpen = true
+            isAnimating = false
+        end)
+    end
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if not gameProcessed and input.KeyCode == Enum.KeyCode.Home then
+        if not LoginFrame.Visible and not LoadingFrame.Visible then
+            toggleMainFrame()
+        end
+    end
+end)
+
+---------------------------------------------------------
+-- ANIMAÇÕES DE ENTRADA E LOGIN
+---------------------------------------------------------
+tweenObj(LoadingBarFill, 4.0, {Size = UDim2.new(1, 0, 1, 0)})
+wait(4.2)
+
+tweenObj(LoadingFrame, 0.5, {BackgroundTransparency = 1})
+tweenObj(LoadingBgImage, 0.5, {ImageTransparency = 1})
+tweenObj(LoadingTitle, 0.5, {TextTransparency = 1})
+tweenObj(LoadingBarBg, 0.5, {BackgroundTransparency = 1})
+wait(0.5)
+LoadingFrame.Visible = false
+
+LoginFrame.Visible = true
+LoginFrame.Size = UDim2.new(0, 380, 0, 0)
+tweenObj(LoginFrame, 0.4, {Size = UDim2.new(0, 380, 0, 500)})
+
+LoginBtn.MouseButton1Click:Connect(function()
+    if PassBox.Text == "123" then
+        StatusLabel.TextColor3 = Config.MatrixGreen
+        StatusLabel.Text = "ACESSO CONCEDIDO..."
+        
+        -- CAPTURA DO NOME DE USUARIO DIGITADO
+        local enteredUser = UserBox.Text
+        if enteredUser == "" or string.gsub(enteredUser, "%s+", "") == "" then
+            enteredUser = LocalPlayer.DisplayName or LocalPlayer.Name
+        end
+        WelcomeText.Text = "Seja Bem-vindo, " .. enteredUser
+        
+        wait(0.4)
+        
+        tweenObj(LoginFrame, 0.3, {Size = UDim2.new(0, 380, 0, 0)})
+        wait(0.3)
+        LoginFrame.Visible = false
+        
+        MainFrame.Visible = true
+        StatsFrame.Visible = true
+        NotifFrame.Visible = true
+        
+        MainFrame.Size = UDim2.new(0, 530, 0, 0)
+        tweenObj(MainFrame, 0.4, {Size = UDim2.new(0, 530, 0, 400)})
+        isMainOpen = true
+    else
+        StatusLabel.TextColor3 = Config.BeastColor
+        StatusLabel.Text = "SENHA INCORRETA!"
+    end
+end)
+
+---------------------------------------------------------
+-- GERENCIAMENTO DE ABAS
+---------------------------------------------------------
+local TabHeaderFrame = Instance.new("Frame")
+TabHeaderFrame.Size = UDim2.new(1, -20, 0, 30)
+TabHeaderFrame.Position = UDim2.new(0, 10, 0, 40)
+TabHeaderFrame.BackgroundTransparency = 1
+TabHeaderFrame.Parent = MainFrame
+
+local UIListLayout = Instance.new("UIListLayout")
+UIListLayout.FillDirection = Enum.FillDirection.Horizontal
+UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+UIListLayout.Padding = UDim.new(0, 4)
+UIListLayout.Parent = TabHeaderFrame
+
+local ContentContainer = Instance.new("Frame")
+ContentContainer.Size = UDim2.new(1, -20, 1, -85)
+ContentContainer.Position = UDim2.new(0, 10, 0, 75)
+ContentContainer.BackgroundColor3 = Color3.fromRGB(15, 20, 15)
+ContentContainer.BorderColor3 = Config.MatrixGreen
+ContentContainer.BorderSizePixel = 1
+ContentContainer.ClipsDescendants = true
+ContentContainer.Parent = MainFrame
+
+local Tabs = {}
+local activeTab = nil
+
+local function createTab(name, layoutOrder)
+    local button = Instance.new("TextButton")
+    button.Size = UDim2.new(0.19, 0, 1, 0)
+    button.BackgroundColor3 = Config.DarkBg
+    button.BorderColor3 = Config.MatrixGreen
+    button.Font = Enum.Font.Code
+    button.Text = name
+    button.TextColor3 = Config.MatrixGreen
+    button.TextSize = 10
+    button.LayoutOrder = layoutOrder
+    button.Parent = TabHeaderFrame
+    addClickEffect(button)
+
+    local content = Instance.new("ScrollingFrame")
+    content.Size = UDim2.new(1, -10, 1, -10)
+    content.Position = UDim2.new(0, 5, 0, 5)
+    content.BackgroundTransparency = 1
+    content.ScrollBarThickness = 4
+    content.ScrollBarImageColor3 = Config.MatrixGreen
+    content.Visible = false
+    content.Parent = ContentContainer
+
+    local list = Instance.new("UIListLayout")
+    list.SortOrder = Enum.SortOrder.LayoutOrder
+    list.Padding = UDim.new(0, 8)
+    list.Parent = content
+
+    Tabs[name] = {Button = button, Content = content}
+
+    button.MouseButton1Click:Connect(function()
+        if activeTab == content then return end
+        
+        for _, tab in pairs(Tabs) do
+            if tab.Content.Visible then
+                local oldContent = tab.Content
+                tweenObj(oldContent, 0.15, {Position = UDim2.new(0, -15, 0, 5)})
+                spawn(function()
+                    wait(0.15)
+                    oldContent.Visible = false
+                    oldContent.Position = UDim2.new(0, 5, 0, 5)
+                end)
+            end
+            tweenObj(tab.Button, 0.2, {BackgroundColor3 = Config.DarkBg})
+        end
+
+        activeTab = content
+        content.Position = UDim2.new(0, 25, 0, 5)
+        content.Visible = true
+        tweenObj(content, 0.2, {Position = UDim2.new(0, 5, 0, 5)})
+        tweenObj(button, 0.2, {BackgroundColor3 = Config.HeaderBg})
+    end)
+end
+
+createTab("Visuals", 1)
+createTab("Computadores", 2)
+createTab("Jogadores", 3)
+createTab("Mundo", 4)
+createTab("Configs", 5)
+
+Tabs["Visuals"].Content.Visible = true
+Tabs["Visuals"].Button.BackgroundColor3 = Config.HeaderBg
+activeTab = Tabs["Visuals"].Content
+
+local function createToggle(parent, text, configKey, callback)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(1, -10, 0, 30)
+    frame.BackgroundTransparency = 1
+    frame.Parent = parent
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(0.65, 0, 1, 0)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.Code
+    label.Text = text
+    label.TextColor3 = Config.MatrixGreen
+    label.TextSize = 12
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = frame
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.3, 0, 0.8, 0)
+    btn.Position = UDim2.new(0.68, 0, 0.1, 0)
+    btn.Font = Enum.Font.Code
+    btn.TextSize = 11
+    btn.BorderColor3 = Config.MatrixGreen
+    btn.Parent = frame
+    addClickEffect(btn)
+
+    local function updateVisual(s)
+        btn.Text = s and "[ ATIVADO ]" or "[ DESATIVADO ]"
+        btn.TextColor3 = s and Config.MatrixGreen or Color3.fromRGB(150, 150, 150)
+        tweenObj(btn, 0.2, {BackgroundColor3 = s and Config.HeaderBg or Config.DarkBg})
+    end
+
+    updateVisual(Config[configKey])
+
+    btn.MouseButton1Click:Connect(function()
+        local newState = not Config[configKey]
+        updateToggleState(configKey, newState, true)
+    end)
+
+    ToggleControls[configKey] = {
+        Update = updateVisual,
+        Callback = callback
+    }
+end
+
+---------------------------------------------------------
+-- SISTEMA DE VISUAIS
+---------------------------------------------------------
+local function isComputerCompleted(comp)
+    if not comp then return false end
+    if comp:FindFirstChild("IsHacked") and comp.IsHacked.Value == true then return true end
+    if comp:FindFirstChild("Hacked") and comp.Hacked.Value == true then return true end
+    local screen = comp:FindFirstChild("Screen") or comp:FindFirstChild("ComputerScreen")
+    if screen then
+        if screen.BrickColor == BrickColor.new("Bright green") or screen.Color == Color3.fromRGB(0, 255, 0) or screen.Color == Config.CompletedColor then 
+            return true 
+        end
+    end
+    return false
+end
+
+local function getPlayerColor(player)
+    if not player or not player.Character then return Config.MatrixGreen end
+    local isBeast = player:FindFirstChild("IsBeast") 
+        or player.Character:FindFirstChild("Hammer") 
+        or player.Character:FindFirstChild("Marreta")
+        or (player:FindFirstChild("Backpack") and (player.Backpack:FindFirstChild("Hammer") or player.Backpack:FindFirstChild("Marreta")))
+    return isBeast and Config.BeastColor or Config.MatrixGreen
+end
+
+local function clearHighlight(instance)
+    if ActiveHighlights[instance] then
+        ActiveHighlights[instance]:Destroy()
+        ActiveHighlights[instance] = nil
+    end
+end
+
+local function applyHighlight(instance, color)
+    if not instance then return end
+    if ActiveHighlights[instance] then
+        ActiveHighlights[instance].FillColor = color
+        ActiveHighlights[instance].OutlineColor = color
+        return
+    end
+    local hl = Instance.new("Highlight")
+    hl.FillColor = color
+    hl.FillTransparency = 0.5
+    hl.OutlineColor = color
+    hl.OutlineTransparency = 0
+    hl.Adornee = instance
+    hl.Parent = instance
+    ActiveHighlights[instance] = hl
+end
+
+local function removeDistance(character)
+    if ActiveDistances[character] then
+        ActiveDistances[character]:Destroy()
+        ActiveDistances[character] = nil
+    end
+end
+
+local function applyDistance(character, color)
+    if not character then return end
+    local head = character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart")
+    if not head then return end
+
+    local bb = ActiveDistances[character]
+    if not bb or not bb.Parent then
+        bb = Instance.new("BillboardGui")
+        bb.Adornee = head
+        bb.Size = UDim2.new(0, 100, 0, 25)
+        bb.StudsOffset = Vector3.new(0, 3.5, 0)
+        bb.AlwaysOnTop = true
+        bb.Parent = head
+
+        local label = Instance.new("TextLabel")
+        label.Name = "DistLabel"
+        label.Size = UDim2.new(1, 0, 1, 0)
+        label.BackgroundTransparency = 1
+        label.Font = Enum.Font.Code
+        label.TextSize = 13
+        label.TextColor3 = color
+        label.TextStrokeTransparency = 0.3
+        label.Text = "[0m]"
+        label.Parent = bb
+
+        ActiveDistances[character] = bb
+    end
+end
+
+local function clearTracer(character)
+    if ActiveTracers[character] then
+        ActiveTracers[character]:Destroy()
+        ActiveTracers[character] = nil
+    end
+end
+
+local function updateTracer(character, color)
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local localHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+
+    if not hrp or not humanoid or humanoid.Health <= 0 or not localHrp then
+        clearTracer(character)
+        return
+    end
+
+    local screenPos, onScreen = Camera:WorldToViewportPoint(hrp.Position)
+    if onScreen and screenPos.Z > 0 then
+        local line = ActiveTracers[character]
+        if not line or not line.Parent then
+            line = Instance.new("Frame")
+            line.Name = "TracerLine"
+            line.BorderSizePixel = 0
+            line.AnchorPoint = Vector2.new(0.5, 0.5)
+            line.Parent = TracerGui
+            ActiveTracers[character] = line
+        end
+
+        local viewportSize = Camera.ViewportSize
+        local origin = Vector2.new(viewportSize.X / 2, viewportSize.Y)
+        local target = Vector2.new(screenPos.X, screenPos.Y)
+
+        local distance = (target - origin).Magnitude
+        local angle = math.atan2(target.Y - origin.Y, target.X - origin.X)
+
+        line.Size = UDim2.new(0, distance, 0, 1.5)
+        line.Position = UDim2.new(0, (origin.X + target.X) / 2, 0, (origin.Y + target.Y) / 2)
+        line.Rotation = math.deg(angle)
+        line.BackgroundColor3 = color
+        line.Visible = true
+    else
+        if ActiveTracers[character] then ActiveTracers[character].Visible = false end
+    end
+end
+
+local function updateComputerDistance(comp, color)
+    if not comp then return end
+    local mainPart = comp:FindFirstChild("Screen") or comp:FindFirstChild("ComputerScreen") or comp.PrimaryPart or comp:FindFirstChildOfClass("BasePart")
+    if not mainPart then return end
+
+    local bb = ActiveCompDistances[comp]
+    if not bb or not bb.Parent then
+        bb = Instance.new("BillboardGui")
+        bb.Adornee = mainPart
+        bb.Size = UDim2.new(0, 100, 0, 25)
+        bb.StudsOffset = Vector3.new(0, 3, 0)
+        bb.AlwaysOnTop = true
+        bb.Parent = mainPart
+
+        local label = Instance.new("TextLabel")
+        label.Name = "CompDistLabel"
+        label.Size = UDim2.new(1, 0, 1, 0)
+        label.BackgroundTransparency = 1
+        label.Font = Enum.Font.Code
+        label.TextSize = 12
+        label.TextStrokeTransparency = 0.3
+        label.Parent = bb
+
+        ActiveCompDistances[comp] = bb
+    end
+
+    local localChar = LocalPlayer.Character
+    local localHrp = localChar and localChar:FindFirstChild("HumanoidRootPart")
+    local label = bb:FindFirstChild("CompDistLabel")
+    
+    if localHrp and label then
+        local dist = math.floor((localHrp.Position - mainPart.Position).Magnitude)
+        label.Text = "[" .. dist .. "m]"
+        label.TextColor3 = color
+    end
+end
+
+local function updateComputerLabel(comp, isDone)
+    if not comp then return end
+    local mainPart = comp:FindFirstChild("Screen") or comp:FindFirstChild("ComputerScreen") or comp.PrimaryPart or comp:FindFirstChildOfClass("BasePart")
+    if not mainPart then return end
+
+    if isDone then
+        local bb = ActiveCompLabels[comp]
+        if not bb or not bb.Parent then
+            bb = Instance.new("BillboardGui")
+            bb.Name = "CompletedTextGui"
+            bb.Adornee = mainPart
+            bb.Size = UDim2.new(0, 200, 0, 30)
+            bb.StudsOffset = Vector3.new(0, 5, 0)
+            bb.AlwaysOnTop = true
+            bb.Parent = mainPart
+
+            local label = Instance.new("TextLabel")
+            label.Name = "StatusLabel"
+            label.Size = UDim2.new(1, 0, 1, 0)
+            label.BackgroundTransparency = 1
+            label.Font = Enum.Font.Code
+            label.TextSize = 13
+            label.TextColor3 = Config.CompletedColor
+            label.TextStrokeTransparency = 0.2
+            label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+            label.Text = "COMPUTADOR COMPLETO! ✅"
+            label.Parent = bb
+
+            ActiveCompLabels[comp] = bb
+        end
+    else
+        if ActiveCompLabels[comp] then
+            ActiveCompLabels[comp]:Destroy()
+            ActiveCompLabels[comp] = nil
+        end
+    end
+end
+
+---------------------------------------------------------
+-- CONFIGURAÇÃO DAS ABAS
+---------------------------------------------------------
+
+-- ABA 1: VISUALS
+createToggle(Tabs["Visuals"].Content, "Highlight Jogadores", "HighlightsEnabled", function(val)
+    if not val then
+        for obj, _ in pairs(ActiveHighlights) do
+            if typeof(obj) == "Instance" and obj:IsA("Model") and Players:GetPlayerFromCharacter(obj) then
+                clearHighlight(obj)
+            end
+        end
+    end
+end)
+
+createToggle(Tabs["Visuals"].Content, "Linhas (Tracers)", "TracersEnabled", function(val)
+    if not val then for char, _ in pairs(ActiveTracers) do clearTracer(char) end end
+end)
+
+createToggle(Tabs["Visuals"].Content, "Exibir Distância Jogadores", "DistanceEnabled", function(val)
+    if not val then for char, _ in pairs(ActiveDistances) do removeDistance(char) end end
+end)
+
+createToggle(Tabs["Visuals"].Content, "Highlight Computadores", "ComputersEnabled", function(val)
+    if not val then for _, comp in ipairs(CachedComputers) do clearHighlight(comp) end end
+end)
+
+createToggle(Tabs["Visuals"].Content, "Exibir Distância Computador", "ComputerDistEnabled", function(val)
+    if not val then
+        for comp, bb in pairs(ActiveCompDistances) do
+            bb:Destroy()
+            ActiveCompDistances[comp] = nil
+        end
+    end
+end)
+
+createToggle(Tabs["Visuals"].Content, "Highlight Marretão", "HammersEnabled", function(val)
+    if not val then for _, hammer in ipairs(CachedHammers) do clearHighlight(hammer) end end
+end)
+
+-- ABA 2: COMPUTADORES
+local compListFrame = Instance.new("Frame")
+compListFrame.Size = UDim2.new(1, -10, 0, 220)
+compListFrame.BackgroundTransparency = 1
+compListFrame.Parent = Tabs["Computadores"].Content
+
+local compScroll = Instance.new("ScrollingFrame")
+compScroll.Size = UDim2.new(1, 0, 1, 0)
+compScroll.BackgroundTransparency = 1
+compScroll.ScrollBarThickness = 4
+compScroll.ScrollBarImageColor3 = Config.MatrixGreen
+compScroll.Parent = compListFrame
+
+local compListLayout = Instance.new("UIListLayout")
+compListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+compListLayout.Padding = UDim.new(0, 5)
+compListLayout.Parent = compScroll
+
+local function safeTeleportToComputer(comp)
+    updateToggleState("NoClipEnabled", false, false)
+    setCharacterCollision(true)
+
+    local localChar = LocalPlayer.Character
+    local localHrp = localChar and localChar:FindFirstChild("HumanoidRootPart")
+    if not localHrp then return end
+
+    local mainPart = comp:FindFirstChild("Screen") or comp:FindFirstChild("ComputerScreen") or comp.PrimaryPart or comp:FindFirstChildOfClass("BasePart")
+    if not mainPart then return end
+
+    localHrp.Velocity = Vector3.new(0, 0, 0)
+    if localHrp:FindFirstChild("AssemblyLinearVelocity") then
+        localHrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+    end
+
+    local targetCFrame = mainPart.CFrame * CFrame.new(0, 1, 3.5)
+    localHrp.CFrame = CFrame.lookAt(targetCFrame.Position, mainPart.Position)
+end
+
+local function refreshComputerList()
+    for _, child in ipairs(compScroll:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+
+    local count = 0
+    for _, obj in ipairs(CachedComputers) do
+        if obj and obj.Parent and not isComputerCompleted(obj) then
+            count = count + 1
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(1, -10, 0, 30)
+            btn.BackgroundColor3 = Config.DarkBg
+            btn.BorderColor3 = Config.MatrixGreen
+            btn.Font = Enum.Font.Code
+            btn.Text = "  [TP SEGURO] Computador " .. count
+            btn.TextColor3 = Config.MatrixGreen
+            btn.TextSize = 12
+            btn.TextXAlignment = Enum.TextXAlignment.Left
+            btn.Parent = compScroll
+            addClickEffect(btn)
+
+            btn.MouseButton1Click:Connect(function()
+                safeTeleportToComputer(obj)
+            end)
+        end
+    end
+    compScroll.CanvasSize = UDim2.new(0, 0, 0, count * 35)
+end
+
+spawn(function()
+    while true do
+        refreshComputerList()
+        wait(3)
+    end
+end)
+
+-- ABA 3: JOGADORES
+local playerScroll = Instance.new("ScrollingFrame")
+playerScroll.Size = UDim2.new(1, -10, 0, 260)
+playerScroll.BackgroundTransparency = 1
+playerScroll.ScrollBarThickness = 4
+playerScroll.ScrollBarImageColor3 = Config.MatrixGreen
+playerScroll.Parent = Tabs["Jogadores"].Content
+
+local playerListLayout = Instance.new("UIListLayout")
+playerListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+playerListLayout.Padding = UDim.new(0, 5)
+playerListLayout.Parent = playerScroll
+
+local function refreshPlayerList()
+    for _, child in ipairs(playerScroll:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+
+    local count = 0
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            count = count + 1
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(1, -10, 0, 32)
+            btn.BackgroundColor3 = Config.DarkBg
+            btn.BorderColor3 = Config.MatrixGreen
+            btn.Font = Enum.Font.Code
+            btn.Text = "  [TP JOGADOR] " .. p.DisplayName .. " (@" .. p.Name .. ")"
+            btn.TextColor3 = Config.MatrixGreen
+            btn.TextSize = 11
+            btn.TextXAlignment = Enum.TextXAlignment.Left
+            btn.Parent = playerScroll
+            addClickEffect(btn)
+
+            btn.MouseButton1Click:Connect(function()
+                if p.Character and p.Character:FindFirstChild("HumanoidRootPart") and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+                    local targetHrp = p.Character.HumanoidRootPart
+                    local localHrp = LocalPlayer.Character.HumanoidRootPart
+                    
+                    updateToggleState("NoClipEnabled", false, false)
+                    setCharacterCollision(true)
+                    localHrp.Velocity = Vector3.new(0, 0, 0)
+                    localHrp.CFrame = targetHrp.CFrame * CFrame.new(0, 0, 3)
+                end
+            end)
+        end
+    end
+    playerScroll.CanvasSize = UDim2.new(0, 0, 0, count * 37)
+end
+
+spawn(function()
+    while true do
+        refreshPlayerList()
+        wait(3)
+    end
+end)
+
+-- ABA 4: MUNDO & JOGADOR
+createToggle(Tabs["Mundo"].Content, "Ativar NoClip (Atravessar Paredes)", "NoClipEnabled", function(val) end)
+
+local wsFrame = Instance.new("Frame")
+wsFrame.Size = UDim2.new(1, -10, 0, 35)
+wsFrame.BackgroundTransparency = 1
+wsFrame.Parent = Tabs["Mundo"].Content
+
+local wsLabel = Instance.new("TextLabel")
+wsLabel.Size = UDim2.new(0, 160, 1, 0)
+wsLabel.BackgroundTransparency = 1
+wsLabel.Font = Enum.Font.Code
+wsLabel.Text = "Velocidade de Ação:"
+wsLabel.TextColor3 = Config.MatrixGreen
+wsLabel.TextSize = 12
+wsLabel.TextXAlignment = Enum.TextXAlignment.Left
+wsLabel.Parent = wsFrame
+
+local wsBox = Instance.new("TextBox")
+wsBox.Size = UDim2.new(0, 100, 0.8, 0)
+wsBox.Position = UDim2.new(0.68, 0, 0.1, 0)
+wsBox.BackgroundColor3 = Config.DarkBg
+wsBox.BorderColor3 = Config.MatrixGreen
+wsBox.Font = Enum.Font.Code
+wsBox.Text = "16"
+wsBox.TextColor3 = Config.MatrixGreen
+wsBox.TextSize = 12
+wsBox.Parent = wsFrame
+
+wsBox.FocusLost:Connect(function()
+    local num = tonumber(wsBox.Text)
+    if num then
+        Config.TargetWalkSpeed = math.clamp(num, 0, 300)
+        applyWalkSpeed()
+    else
+        wsBox.Text = tostring(Config.TargetWalkSpeed)
+    end
+end)
+
+createToggle(Tabs["Mundo"].Content, "Fullbright (Sem Sombras)", "FullbrightEnabled", function(val)
+    if val then
+        Lighting.GlobalShadows = false
+        Lighting.Brightness = 2
+        Lighting.ClockTime = 12
+        Lighting.Ambient = Color3.fromRGB(255, 255, 255)
+    else
+        Lighting.GlobalShadows = OriginalLighting.GlobalShadows
+        Lighting.Ambient = OriginalLighting.Ambient
+    end
+end)
+
+createToggle(Tabs["Mundo"].Content, "Tirar Neblina (No Fog)", "NoFogEnabled", function(val)
+    if val then
+        applyNoFog()
+    else
+        restoreFog()
+    end
+end)
+
+-- ABA 5: GERENCIADOR DE CONFIGURAÇÕES
+local cfgNameLabel = Instance.new("TextLabel")
+cfgNameLabel.Size = UDim2.new(1, -10, 0, 20)
+cfgNameLabel.BackgroundTransparency = 1
+cfgNameLabel.Font = Enum.Font.Code
+cfgNameLabel.Text = "Nome do Perfil de Configuração:"
+cfgNameLabel.TextColor3 = Config.MatrixGreen
+cfgNameLabel.TextSize = 12
+cfgNameLabel.TextXAlignment = Enum.TextXAlignment.Left
+cfgNameLabel.Parent = Tabs["Configs"].Content
+
+local cfgNameBox = Instance.new("TextBox")
+cfgNameBox.Size = UDim2.new(1, -10, 0, 32)
+cfgNameBox.BackgroundColor3 = Config.DarkBg
+cfgNameBox.BorderColor3 = Config.MatrixGreen
+cfgNameBox.Font = Enum.Font.Code
+cfgNameBox.Text = "default"
+cfgNameBox.PlaceholderText = "Digite o nome aqui..."
+cfgNameBox.PlaceholderColor3 = Color3.fromRGB(0, 100, 30)
+cfgNameBox.TextColor3 = Config.MatrixGreen
+cfgNameBox.TextSize = 12
+cfgNameBox.Parent = Tabs["Configs"].Content
+
+local saveBtn = Instance.new("TextButton")
+saveBtn.Size = UDim2.new(1, -10, 0, 32)
+saveBtn.BackgroundColor3 = Config.HeaderBg
+saveBtn.BorderColor3 = Config.MatrixGreen
+saveBtn.Font = Enum.Font.Code
+saveBtn.Text = "💾 SALVAR CONFIGURAÇÃO"
+saveBtn.TextColor3 = Config.MatrixGreen
+saveBtn.TextSize = 12
+saveBtn.Parent = Tabs["Configs"].Content
+addClickEffect(saveBtn)
+
+local loadBtn = Instance.new("TextButton")
+loadBtn.Size = UDim2.new(1, -10, 0, 32)
+loadBtn.BackgroundColor3 = Config.DarkBg
+loadBtn.BorderColor3 = Config.MatrixGreen
+loadBtn.Font = Enum.Font.Code
+loadBtn.Text = "📁 CARREGAR CONFIGURAÇÃO SELECIONADA"
+loadBtn.TextColor3 = Config.MatrixGreen
+loadBtn.TextSize = 12
+loadBtn.Parent = Tabs["Configs"].Content
+addClickEffect(loadBtn)
+
+local deleteBtn = Instance.new("TextButton")
+deleteBtn.Size = UDim2.new(1, -10, 0, 28)
+deleteBtn.BackgroundColor3 = Color3.fromRGB(40, 5, 5)
+deleteBtn.BorderColor3 = Config.BeastColor
+deleteBtn.Font = Enum.Font.Code
+deleteBtn.Text = "🗑️ DELETAR CONFIGURAÇÃO SELECIONADA"
+deleteBtn.TextColor3 = Config.BeastColor
+deleteBtn.TextSize = 11
+deleteBtn.Parent = Tabs["Configs"].Content
+addClickEffect(deleteBtn)
+
+local cfgListLabel = Instance.new("TextLabel")
+cfgListLabel.Size = UDim2.new(1, -10, 0, 20)
+cfgListLabel.BackgroundTransparency = 1
+cfgListLabel.Font = Enum.Font.Code
+cfgListLabel.Text = "Configurações Criadas (Clique para Selecionar):"
+cfgListLabel.TextColor3 = Config.MatrixGreen
+cfgListLabel.TextSize = 12
+cfgListLabel.TextXAlignment = Enum.TextXAlignment.Left
+cfgListLabel.Parent = Tabs["Configs"].Content
+
+local refreshCfgBtn = Instance.new("TextButton")
+refreshCfgBtn.Size = UDim2.new(1, -10, 0, 26)
+refreshCfgBtn.BackgroundColor3 = Config.DarkBg
+refreshCfgBtn.BorderColor3 = Config.MatrixGreen
+refreshCfgBtn.Font = Enum.Font.Code
+refreshCfgBtn.Text = "🔄 ATUALIZAR LISTA DE CONFIGS"
+refreshCfgBtn.TextColor3 = Config.MatrixGreen
+refreshCfgBtn.TextSize = 11
+refreshCfgBtn.Parent = Tabs["Configs"].Content
+addClickEffect(refreshCfgBtn)
+
+local cfgListFrame = Instance.new("Frame")
+cfgListFrame.Size = UDim2.new(1, -10, 0, 130)
+cfgListFrame.BackgroundTransparency = 1
+cfgListFrame.Parent = Tabs["Configs"].Content
+
+local cfgScroll = Instance.new("ScrollingFrame")
+cfgScroll.Size = UDim2.new(1, 0, 1, 0)
+cfgScroll.BackgroundTransparency = 1
+cfgScroll.ScrollBarThickness = 4
+cfgScroll.ScrollBarImageColor3 = Config.MatrixGreen
+cfgScroll.Parent = cfgListFrame
+
+local cfgListLayout = Instance.new("UIListLayout")
+cfgListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+cfgListLayout.Padding = UDim.new(0, 4)
+cfgListLayout.Parent = cfgScroll
+
+local cfgStatus = Instance.new("TextLabel")
+cfgStatus.Size = UDim2.new(1, -10, 0, 25)
+cfgStatus.BackgroundTransparency = 1
+cfgStatus.Font = Enum.Font.Code
+cfgStatus.Text = ""
+cfgStatus.TextColor3 = Config.MatrixGreen
+cfgStatus.TextSize = 11
+cfgStatus.Parent = Tabs["Configs"].Content
+
+local function getFullConfigFileName()
+    local name = string.gsub(cfgNameBox.Text, "[^%w_%-]", "")
+    if name == "" then name = "default" end
+    return "RSociety_Matrix_" .. name .. ".json"
+end
+
+local function refreshConfigList()
+    for _, child in ipairs(cfgScroll:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+
+    local files = {}
+    if listFiles then
+        pcall(function()
+            local allFiles = nil
+            local ok, res = pcall(function() return listFiles() end)
+            if ok and type(res) == "table" then
+                allFiles = res
+            else
+                ok, res = pcall(function() return listFiles("") end)
+                if ok and type(res) == "table" then
+                    allFiles = res
+                else
+                    ok, res = pcall(function() return listFiles(".") end)
+                    if ok and type(res) == "table" then
+                        allFiles = res
+                    end
+                end
+            end
+
+            if allFiles then
+                for _, filePath in ipairs(allFiles) do
+                    local fileName = string.match(filePath, "[^/\\]+$") or filePath
+                    local cfgName = string.match(fileName, "^RSociety_Matrix_(.+)%.json$")
+                    if cfgName then
+                        table.insert(files, cfgName)
+                    end
+                end
+            end
+        end)
+    end
+
+    local count = 0
+    for _, cfgName in ipairs(files) do
+        count = count + 1
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -10, 0, 28)
+        btn.BackgroundColor3 = Config.DarkBg
+        btn.BorderColor3 = Config.MatrixGreen
+        btn.Font = Enum.Font.Code
+        btn.Text = "  📄 " .. cfgName
+        btn.TextColor3 = Config.MatrixGreen
+        btn.TextSize = 11
+        btn.TextXAlignment = Enum.TextXAlignment.Left
+        btn.Parent = cfgScroll
+        addClickEffect(btn)
+
+        btn.MouseButton1Click:Connect(function()
+            cfgNameBox.Text = cfgName
+            cfgStatus.TextColor3 = Config.MatrixGreen
+            cfgStatus.Text = "SELECIONADO: " .. cfgName
+        end)
+    end
+    cfgScroll.CanvasSize = UDim2.new(0, 0, 0, count * 32)
+end
+
+refreshCfgBtn.MouseButton1Click:Connect(function()
+    refreshConfigList()
+    cfgStatus.TextColor3 = Config.MatrixGreen
+    cfgStatus.Text = "LISTA DE CONFIGS ATUALIZADA!"
+end)
+
+saveBtn.MouseButton1Click:Connect(function()
+    if writeFile then
+        local filename = getFullConfigFileName()
+        local data = {
+            HighlightsEnabled = Config.HighlightsEnabled,
+            TracersEnabled = Config.TracersEnabled,
+            DistanceEnabled = Config.DistanceEnabled,
+            ComputersEnabled = Config.ComputersEnabled,
+            ComputerDistEnabled = Config.ComputerDistEnabled,
+            HammersEnabled = Config.HammersEnabled,
+            FullbrightEnabled = Config.FullbrightEnabled,
+            NoFogEnabled = Config.NoFogEnabled,
+            NoClipEnabled = Config.NoClipEnabled,
+            TargetWalkSpeed = Config.TargetWalkSpeed
+        }
+        local success, err = pcall(function()
+            writeFile(filename, HttpService:JSONEncode(data))
+        end)
+        if success then
+            cfgStatus.TextColor3 = Config.MatrixGreen
+            cfgStatus.Text = "SALVO COM SUCESSO: " .. filename
+            refreshConfigList()
+        else
+            cfgStatus.TextColor3 = Config.BeastColor
+            cfgStatus.Text = "ERRO AO SALVAR ARQUIVO!"
+        end
+    else
+        cfgStatus.TextColor3 = Config.BeastColor
+        cfgStatus.Text = "ERRO: EXECUTOR NÃO SUPORTA WRITEFILE!"
+    end
+end)
+
+loadBtn.MouseButton1Click:Connect(function()
+    local filename = getFullConfigFileName()
+    local loaded = false
+    
+    if isFile and readFile then
+        if isFile(filename) then
+            local fileContent = readFile(filename)
+            if fileContent then
+                local success, data = pcall(function()
+                    return HttpService:JSONDecode(fileContent)
+                end)
+                if success and type(data) == "table" then
+                    for k, v in pairs(data) do
+                        if Config[k] ~= nil then
+                            updateToggleState(k, v, false)
+                        end
+                    end
+                    if data.TargetWalkSpeed then
+                        Config.TargetWalkSpeed = data.TargetWalkSpeed
+                        wsBox.Text = tostring(Config.TargetWalkSpeed)
+                        applyWalkSpeed()
+                    end
+                    loaded = true
+                    cfgStatus.TextColor3 = Config.MatrixGreen
+                    cfgStatus.Text = "CARREGADO: " .. cfgNameBox.Text
+                end
+            end
+        end
+    end
+    
+    if not loaded then
+        cfgStatus.TextColor3 = Config.BeastColor
+        cfgStatus.Text = "ERRO AO CARREGAR CONFIGURAÇÃO!"
+    end
+end)
+
+deleteBtn.MouseButton1Click:Connect(function()
+    local filename = getFullConfigFileName()
+    if isFile and delFile and isFile(filename) then
+        delFile(filename)
+        cfgStatus.TextColor3 = Config.BeastColor
+        cfgStatus.Text = "CONFIG DELETADA: " .. cfgNameBox.Text
+        refreshConfigList()
+    else
+        cfgStatus.TextColor3 = Config.BeastColor
+        cfgStatus.Text = "NÃO FOI POSSÍVEL DELETAR!"
+    end
+end)
+
+spawn(function()
+    wait(1)
+    refreshConfigList()
+end)
+
+---------------------------------------------------------
+-- LOOP PRINCIPAL DE RENDERIZAÇÃO
+---------------------------------------------------------
+RunService.RenderStepped:Connect(function()
+    local localChar = LocalPlayer.Character
+    local localHrp = localChar and localChar:FindFirstChild("HumanoidRootPart")
+
+    for char, _ in pairs(ActiveTracers) do
+        if not char or not char.Parent or not char:FindFirstChild("HumanoidRootPart") or not Players:GetPlayerFromCharacter(char) then
+            clearTracer(char)
+        end
+    end
+    for char, _ in pairs(ActiveDistances) do
+        if not char or not char.Parent or not char:FindFirstChild("HumanoidRootPart") or not Players:GetPlayerFromCharacter(char) then
+            removeDistance(char)
+        end
+    end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            local char = player.Character
+            local color = getPlayerColor(player)
+
+            if Config.HighlightsEnabled then applyHighlight(char, color) end
+            if Config.TracersEnabled then updateTracer(char, color) end
+
+            if Config.DistanceEnabled then
+                applyDistance(char, color)
+                if localHrp and char:FindFirstChild("HumanoidRootPart") and ActiveDistances[char] then
+                    local dist = math.floor((localHrp.Position - char.HumanoidRootPart.Position).Magnitude)
+                    local label = ActiveDistances[char]:FindFirstChild("DistLabel")
+                    if label then
+                        label.Text = "[" .. dist .. "m]"
+                        label.TextColor3 = color
+                    end
+                end
+            end
+        end
+    end
+
+    for _, comp in ipairs(CachedComputers) do
+        if comp and comp.Parent then
+            local completed = isComputerCompleted(comp)
+            local color = completed and Config.CompletedColor or Config.PurpleColor
+
+            if Config.ComputersEnabled then applyHighlight(comp, color) end
+            if Config.ComputerDistEnabled then updateComputerDistance(comp, color) end
+            updateComputerLabel(comp, completed)
+        end
+    end
+
+    if Config.HammersEnabled then
+        for _, hammer in ipairs(CachedHammers) do
+            if hammer and hammer.Parent then
+                applyHighlight(hammer, Color3.fromRGB(255, 170, 0))
+            end
+        end
+    end
+end)
